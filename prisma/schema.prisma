@@ -2134,6 +2134,7 @@ model StoreAudit {
   by        String
   action    String
   detail    String
+  itemId    String? // the item a "Count matched" line is about (older lines: none)
 
   @@index([outletId, createdAt])
   @@map("store_audit")
