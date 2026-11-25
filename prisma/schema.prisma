@@ -2138,3 +2138,55 @@ model StoreAudit {
   @@index([outletId, createdAt])
   @@map("store_audit")
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// T1 Task Portal — Head Accountant master daily report (/t1 portal)
+// Standalone like Store Stock: own tables, no relations to other models.
+// Reports are never deleted; every save also writes an immutable revision.
+// ─────────────────────────────────────────────────────────────────────────────
+model T1User {
+  id           String   @id @default(cuid())
+  outletId     String
+  username     String                     // lower-cased login name
+  displayName  String
+  passwordHash String
+  isActive     Boolean  @default(true)
+  createdBy    String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([outletId, username])
+  @@index([outletId])
+  @@map("t1_users")
+}
+
+model T1Report {
+  id        String   @id @default(cuid())
+  outletId  String
+  date      String                        // report date YYYY-MM-DD
+  branch    String                        // e.g. Ongole | Kandukur
+  data      Json
+  version   Int      @default(1)
+  createdBy String
+  updatedBy String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([outletId, date, branch])
+  @@index([outletId, date])
+  @@map("t1_reports")
+}
+
+model T1ReportRevision {
+  id        String   @id @default(cuid())
+  reportId  String
+  outletId  String
+  version   Int
+  data      Json
+  savedBy   String
+  createdAt DateTime @default(now())
+
+  @@unique([reportId, version])
+  @@index([outletId, createdAt])
+  @@map("t1_report_revisions")
+}
