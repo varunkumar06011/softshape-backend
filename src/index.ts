@@ -98,6 +98,7 @@ import { verificationRouter } from "./routes/verification"; // OTP verification 
 import { superadminRouter } from "./routes/superadmin";    // Superadmin platform management
 import storeStockRouter from "./routes/storeStock";             // Standalone /store portal (outlet code in URL, own tables)
 import t1PortalRouter from "./routes/t1Portal";                   // Standalone /t1 portal (Head Accountant daily report, own tables)
+import nsncRouter from "./routes/nsnc";                           // NSNC AI assistant for the /t1 portal (read-only, Gemini)
 import { publicRouter } from "./routes/public";            // Public-facing endpoints (QR menu, customer)
 import edgeRouter from "./routes/edge";                    // Edge server sync (orders, config changes)
 import outputRouter from "./routes/output";                // Output Intent API (R2)
@@ -645,6 +646,7 @@ app.use("/api/superadmin", superadminRouter);
 app.use("/api/public", publicRouter);
 app.use("/api/store-stock", storeStockRouter);
 app.use("/api/t1", t1PortalRouter);
+app.use("/api/nsnc", nsncRouter);
 // Edge server routes — sync receiver, config download, changes endpoint
 // The /register endpoint handles its own token verification (no authenticate middleware).
 // All other edge routes require authenticate (JWT) for tenant validation.
