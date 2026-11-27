@@ -82,7 +82,7 @@ async function lookupOutlet(raw: string): Promise<OutletRef | null> {
   return outlet;
 }
 
-async function withOutlet(req: Request, res: Response, next: NextFunction) {
+export async function withOutlet(req: Request, res: Response, next: NextFunction) {
   try {
     const ip = req.ip || "unknown";
     if (tooManyMisses(ip)) return res.status(429).json({ error: "Too many wrong attempts. Try again in a few minutes." });
@@ -102,7 +102,7 @@ const outletOf = (req: Request): OutletRef => (req as any).outlet;
 // ── Accountant session ───────────────────────────────────────────────────────
 interface T1Session { uid: string; outletId: string; name: string; username: string }
 
-async function withAccountant(req: Request, res: Response, next: NextFunction) {
+export async function withAccountant(req: Request, res: Response, next: NextFunction) {
   try {
     const h = String(req.headers.authorization || "");
     const token = h.startsWith("Bearer ") ? h.slice(7) : "";
