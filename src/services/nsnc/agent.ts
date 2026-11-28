@@ -6,6 +6,10 @@
 //
 // The API key is read from GEMINI_API_KEY on the server only. It is sent in the
 // x-goog-api-key header (never in a URL) and is never logged or returned.
+//
+// Every step is time-bound (Gemini calls and tool reads alike), a question can
+// be stopped through opts.signal, and opts.onStage reports progress
+// ("Reading Store portal, POS sales") for the NSNC screen.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import logger from "../../lib/logger";
@@ -22,9 +26,50 @@ const TOTAL_BUDGET_MS = 150_000;
 const FINAL_RESERVE_MS = 35_000; // always keep time to write the answer
 const FINAL_NUDGE = "[Enough data fetched. Write the final answer now from the tool results above; do not call more tools.]";
 const MAX_RESULT_CHARS = 60_000;
+const TOOL_CONCURRENCY = 3; // reads run together, but never hog the DB pool
 
 export class NsncError extends Error {
   constructor(public status: number, message: string) { super(message); }
+}
+
+// ── Stopping and time limits ────────────────────────────────────────────────
+// The caller aborts opts.signal (ideally with an NsncError as the reason) to
+// stop a question; the work then ends at the next step with that error.
+function cancelError(signal: AbortSignal): NsncError {
+  const r: unknown = signal.reason;
+  return r instanceof NsncError ? r : new NsncError(409, "NSNC stopped this question.");
+}
+function checkCancel(signal?: AbortSignal): void {
+  if (signal?.aborted) throw cancelError(signal);
+}
+
+// Waits for p until `deadline` (epoch ms) or until the signal aborts. The work
+// behind p is not killed (a read-only DB read just finishes on its own); its
+// result is simply no longer waited for.
+export function withDeadline<T>(p: Promise<T>, deadline: number, signal?: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => { cleanup(); reject(cancelError(signal!)); };
+    const cleanup = () => { if (timer) clearTimeout(timer); signal?.removeEventListener("abort", onAbort); };
+    if (signal?.aborted) { reject(cancelError(signal)); return; }
+    timer = setTimeout(() => { cleanup(); reject(new ToolError("Reading this data took too long, so it was skipped.")); }, Math.max(0, deadline - Date.now()));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    p.then((v) => { cleanup(); resolve(v); }, (e) => { cleanup(); reject(e); });
+  });
+}
+
+// Runs fn over items, at most `limit` at a time; results keep the item order.
+export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
 }
 
 export const nsncEnabled = () => !!process.env.GEMINI_API_KEY;
@@ -60,6 +105,7 @@ How to work:
 Answer style:
 - Reply in the user's language (English, Telugu or mixed, as they write).
 - Start with the direct answer in one or two lines, then short headings / bullet points. Use a small table for comparisons or day-wise lists (at most ~15 rows; summarise the rest).
+- Plain Markdown only, no HTML tags (no <br>); keep each table cell short and on one line, and put longer explanations in bullets below the table.
 - Format money like ₹1,23,456 and dates like 25-11-2026. Keep quantities in their unit (kg, piece, ml …).
 - Be concise. No filler, no repeating the question.
 - You can only read data. If asked to change, add or delete anything, say NSNC cannot change data and where in Softshape to do it.
@@ -95,7 +141,17 @@ function clip(result: unknown): unknown {
 
 export interface AskResult { answer: string; sources: { tool: string; label: string; args: any }[]; model: string; ms: number }
 
-export async function askNsnc(ctx: NsncCtx, question: string, history: { role: "user" | "model"; text: string }[]): Promise<AskResult> {
+export interface AskOpts {
+  /** Abort to stop the question; Gemini calls stop at once, the rest at the next step. */
+  signal?: AbortSignal;
+  /** Progress for the screen, e.g. "Reading Store portal, POS sales". */
+  onStage?: (stage: string) => void;
+}
+
+export async function askNsnc(ctx: NsncCtx, question: string, history: { role: "user" | "model"; text: string }[], opts: AskOpts = {}): Promise<AskResult> {
+  const { signal } = opts;
+  const stage = (s: string) => { try { opts.onStage?.(s); } catch { /* progress only */ } };
+  checkCancel(signal);
   const started = Date.now();
   const past: Content[] = history.map((h) => ({ role: h.role, parts: [{ text: h.text }] }));
   const contents: Content[] = [...past, { role: "user", parts: [{ text: question }] }];
@@ -108,14 +164,17 @@ export async function askNsnc(ctx: NsncCtx, question: string, history: { role: "
 
   // One Gemini request, with a fallback model and friendly errors.
   const generate = async (body: any, budgetMs: number): Promise<any> => {
+    checkCancel(signal);
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), Math.max(5_000, Math.min(CALL_TIMEOUT_MS, budgetMs)));
+    const onCancel = () => ctl.abort();
+    signal?.addEventListener("abort", onCancel, { once: true });
     try {
       try {
         return await callGemini(model, body, ctl.signal);
       } catch (e: any) {
         // The preferred model is missing or overloaded: switch to the stable one.
-        if (model !== FALLBACK_MODEL && [404, 429, 500, 503].includes(e.httpStatus)) {
+        if (!ctl.signal.aborted && model !== FALLBACK_MODEL && [404, 429, 500, 503].includes(e.httpStatus)) {
           logger.warn({ status: e.httpStatus, model }, "[NSNC] model unavailable, using fallback");
           model = FALLBACK_MODEL;
           return await callGemini(model, body, ctl.signal);
@@ -123,22 +182,26 @@ export async function askNsnc(ctx: NsncCtx, question: string, history: { role: "
         throw e;
       }
     } catch (e: any) {
+      checkCancel(signal); // stopped on purpose, not a failure
       if (e instanceof NsncError) throw e;
-      if (e?.name === "AbortError") throw new NsncError(504, "NSNC took too long. Try a shorter date range or a simpler question.");
+      if (e?.name === "AbortError" || ctl.signal.aborted) throw new NsncError(504, "NSNC took too long. Try a shorter date range or a simpler question.");
       logger.error({ status: e?.httpStatus, msg: e?.message }, "[NSNC] Gemini call failed");
       if (e?.httpStatus === 429) throw new NsncError(429, "NSNC is busy right now (AI usage limit reached). Please try again in a minute.");
       if (e?.httpStatus === 400 || e?.httpStatus === 401 || e?.httpStatus === 403) throw new NsncError(503, "NSNC could not reach the AI service (key or setup problem). Ask the admin to check the AI key.");
       throw new NsncError(502, "NSNC could not reach the AI service. Please try again.");
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onCancel);
     }
   };
   const textOf = (parts: Part[]) => parts.filter((p) => p.text && !p.thought).map((p) => p.text).join("").trim();
   const done = (answer: string): AskResult => ({ answer, sources, model, ms: Date.now() - started });
 
+  stage("Understanding your question");
   for (let round = 0; round < MAX_ROUNDS; round++) {
     if (left() < FINAL_RESERVE_MS + 10_000) break;
     const force = round === MAX_ROUNDS - 1 || toolCalls >= MAX_TOOL_CALLS || left() < FINAL_RESERVE_MS + 30_000;
+    if (round > 0) stage(force ? "Writing the answer" : "Analysing the numbers");
     const send = force
       ? [...contents.slice(0, -1), { ...contents[contents.length - 1], parts: [...contents[contents.length - 1].parts, { text: FINAL_NUDGE }] }]
       : contents;
@@ -169,16 +232,22 @@ export async function askNsnc(ctx: NsncCtx, question: string, history: { role: "
     if (force) break; // it still wants more data: answer from what we have
 
     contents.push({ role: "model", parts }); // keep the parts exactly (thought signatures included)
-    const responses: Part[] = [];
-    for (const p of calls) {
+    stage(`Reading ${[...new Set(calls.map((p) => TOOL_LABEL[p.functionCall!.name] || "data"))].join(", ")}`);
+
+    // This round's reads run together (a few at a time) and all stop waiting at
+    // the same deadline, so one slow read can't hold the whole answer up.
+    const deadline = Date.now() + Math.max(5_000, left() - FINAL_RESERVE_MS);
+    const results = await mapLimit(calls, TOOL_CONCURRENCY, async (p) => {
       const fc = p.functionCall!;
-      toolCalls++;
-      let result: unknown;
+      const args = fc.args || {};
       const t0 = Date.now();
+      let result: unknown;
+      let ok = false;
       try {
-        result = clip(await runTool(fc.name, fc.args || {}, ctx));
-        sources.push({ tool: fc.name, label: TOOL_LABEL[fc.name] || fc.name, args: fc.args || {} });
+        result = clip(await withDeadline(runTool(fc.name, args, ctx), deadline, signal));
+        ok = true;
       } catch (err: any) {
+        checkCancel(signal);
         if (err instanceof ToolError) result = { error: err.message };
         else {
           logger.error({ err: err?.message, tool: fc.name }, "[NSNC] tool failed");
@@ -186,14 +255,22 @@ export async function askNsnc(ctx: NsncCtx, question: string, history: { role: "
         }
       }
       logger.info({ tool: fc.name, ms: Date.now() - t0 }, "[NSNC] tool");
-      gathered.push({ tool: fc.name, args: fc.args || {}, result });
-      responses.push({ functionResponse: { name: fc.name, ...(fc.id ? { id: fc.id } : {}), response: { result } } });
+      return { fc, args, result, ok };
+    });
+    checkCancel(signal);
+    toolCalls += calls.length;
+    const responses: Part[] = [];
+    for (const r of results) {
+      if (r.ok) sources.push({ tool: r.fc.name, label: TOOL_LABEL[r.fc.name] || r.fc.name, args: r.args });
+      gathered.push({ tool: r.fc.name, args: r.args, result: r.result });
+      responses.push({ functionResponse: { name: r.fc.name, ...(r.fc.id ? { id: r.fc.id } : {}), response: { result: r.result } } });
     }
     contents.push({ role: "user", parts: responses });
   }
 
   // Final answer from the data already fetched (no more tool calls possible).
   if (!gathered.length) throw new NsncError(502, "NSNC could not form an answer. Please rephrase the question.");
+  stage("Writing the answer");
   const facts = JSON.stringify(gathered).slice(0, 220_000);
   const data = await generate({
     systemInstruction: { parts: [{ text: sys }] },

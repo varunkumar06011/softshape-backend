@@ -23,7 +23,11 @@ vi.mock("../lib/prisma", () => {
         findFirst: async ({ where }: any) => outlets.find((o) => (where.restaurantCode ? o.restaurantCode === where.restaurantCode : o.id === where.id)) ?? null,
         findMany: async ({ where }: any) => outlets.filter((o) => o.organizationId === where.organizationId && o.isActive),
       },
-      t1User: { findFirst: async ({ where }: any) => (where.id === "u1" && where.outletId === "o1" ? { id: "u1", outletId: "o1", displayName: "Vasavi", username: "vasavi", isActive: true } : null) },
+      t1User: {
+        findFirst: async ({ where }: any) => (["u1", "u2"].includes(where.id) && where.outletId === "o1"
+          ? { id: where.id, outletId: "o1", displayName: where.id === "u1" ? "Vasavi" : "Ravi", username: where.id === "u1" ? "vasavi" : "ravi", isActive: true }
+          : null),
+      },
     },
   };
 });
@@ -33,9 +37,17 @@ vi.mock("../services/nsnc/agent", () => {
   return {
     NsncError,
     nsncEnabled: () => !!process.env.GEMINI_API_KEY,
-    askNsnc: async (ctx: any, question: string, history: any[]) => {
+    askNsnc: async (ctx: any, question: string, history: any[], opts: any = {}) => {
       seen.ctx = ctx; seen.question = question; seen.history = history;
       if (question === "slow") throw new NsncError(504, "NSNC took too long.");
+      if (question === "wait") { // keeps working until it is stopped
+        opts.onStage?.("Reading Store portal");
+        await new Promise((_resolve, reject) => opts.signal.addEventListener("abort", () => reject(opts.signal.reason)));
+      }
+      if (question === "later") { // answers after a short while
+        opts.onStage?.("Reading Store portal");
+        await new Promise((r) => setTimeout(r, 150));
+      }
       return { answer: "**900 eggs** were used.", sources: [{ tool: "store_stock", label: "Store portal", args: { from: "2026-11-01", to: "2026-11-26", search: "egg" } }], model: "test", ms: 5 };
     },
   };
@@ -94,5 +106,65 @@ describe("NSNC route", () => {
     const r = await request(app).post("/api/nsnc/VGR/ask").set("Authorization", `Bearer ${token()}`).send({ question: "slow" });
     expect(r.status).toBe(504);
     expect(r.body.error).toMatch(/too long/);
+  });
+});
+
+describe("NSNC jobs (answer in the background, picked up by polling)", () => {
+  const auth = (uid = "u1") => ({ Authorization: `Bearer ${token("o1", uid)}` });
+  const start = (question: string, uid = "u1") => request(app).post("/api/nsnc/VGR/jobs").set(auth(uid)).send({ question });
+  const poll = (id: string, v?: number, uid = "u1") => request(app).get(`/api/nsnc/VGR/jobs/${id}${v ? `?v=${v}` : ""}`).set(auth(uid));
+  const waitDone = async (id: string, v: number) => {
+    let body: any = { status: "working", v };
+    for (let i = 0; i < 6 && body.status === "working"; i++) body = (await poll(id, body.v)).body;
+    return body;
+  };
+
+  it("starts at once and the poll picks up the answer", async () => {
+    const s = await start("later");
+    expect(s.status).toBe(202);
+    expect(s.body).toMatchObject({ status: "working" });
+    expect(s.body.id).toMatch(/^[0-9a-f]{24}$/);
+    const first = await poll(s.body.id);
+    expect(first.body.status === "done" || first.body.stage === "Reading Store portal" || first.body.stage === "Starting").toBe(true);
+    const done = await waitDone(s.body.id, s.body.v);
+    expect(done).toMatchObject({ status: "done", answer: "**900 eggs** were used.", sources: [{ label: "Store portal", from: "2026-11-01", to: "2026-11-26", search: "egg" }] });
+    expect(JSON.stringify(done)).not.toContain("test-key");
+  });
+
+  it("a poll waits for news instead of repeating the same state", async () => {
+    const s = await start("later");
+    const t0 = Date.now();
+    const done = await waitDone(s.body.id, s.body.v);
+    expect(done.status).toBe("done");
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(100); // it waited for the answer (150 ms)
+  });
+
+  it("a new question stops the one still running (never 'still answering')", async () => {
+    const a = await start("wait");
+    const b = await start("How are you");
+    expect(b.status).toBe(202);
+    const old = await poll(a.body.id);
+    expect(old.body).toMatchObject({ status: "error", code: 409, error: "Stopped because you asked a new question." });
+    expect((await waitDone(b.body.id, b.body.v)).status).toBe("done");
+  });
+
+  it("can be stopped", async () => {
+    const a = await start("wait");
+    const d = await request(app).delete(`/api/nsnc/VGR/jobs/${a.body.id}`).set(auth());
+    expect(d.body).toMatchObject({ status: "error", error: "Stopped." });
+    expect((await poll(a.body.id)).body).toMatchObject({ status: "error", error: "Stopped." });
+  });
+
+  it("only the person who asked can read the answer", async () => {
+    const a = await start("later");
+    expect((await poll(a.body.id, undefined, "u2")).status).toBe(404);
+    expect((await poll("0123456789abcdef01234567")).status).toBe(404);
+    expect((await poll(a.body.id)).status).toBe(200);
+  });
+
+  it("checks the question and the key before starting", async () => {
+    expect((await start(" ")).status).toBe(400);
+    delete process.env.GEMINI_API_KEY;
+    expect((await start("eggs?")).status).toBe(503);
   });
 });
