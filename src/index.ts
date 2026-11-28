@@ -108,6 +108,7 @@ import otaRouter from "./routes/ota";                      // OTA web bundle upd
 import { authenticate, authenticateEdge, optionalAuth, requireRole, type AuthRequest } from "./middleware/auth";
 import { withTenantContext } from "./middleware/tenantContext";
 import { resolveKitchenRestaurantId } from "./lib/tenantContext";
+import { joinOrgRoomIfAllowed, signalSalesOnSuccess } from "./lib/salesSignal";
 import { assertTenantScope } from "./middleware/tenantScope";
 import { assertSubscriptionActive } from "./middleware/subscriptionCheck";
 
@@ -600,7 +601,8 @@ app.use("/api/orders", authenticate, assertTenantScope, assertSubscriptionActive
 app.use("/api/sections", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, sectionsRouter);
 app.use("/api/tables", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, tablesRouter);
 app.use("/api/representative-qr", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, representativeQrRouter);
-app.use("/api/transactions", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, transactionRoutes);
+// signalSalesOnSuccess: after a saved bill/expense change, tell admin screens to refresh (lib/salesSignal.ts).
+app.use("/api/transactions", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, signalSalesOnSuccess, transactionRoutes);
 app.use("/api/bar/menu", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, barMenuRouter);
 app.use("/api/bar/tables", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, barTablesRouter);
 app.use("/api/bar/inventory", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, barInventoryRouter);
@@ -608,14 +610,14 @@ app.use("/api/print", printRouter);
 app.use("/api/captain-assignments", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, captainAssignmentsRouter);
 app.use("/api/captain-targets", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, captainTargetsRouter);
 app.use("/api/payroll", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, payrollRouter);
-app.use("/api/expenditures", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, expendituresRouter);
-app.use("/api/vouchers", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, expendituresRouter);
+app.use("/api/expenditures", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, signalSalesOnSuccess, expendituresRouter);
+app.use("/api/vouchers", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, signalSalesOnSuccess, expendituresRouter);
 app.use("/api/ledger-categories", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, ledgerCategoriesRouter);
 app.use("/api/opening-balance", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, openingBalanceRouter);
 app.use("/api/vendors", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, vendorsRouter);
 app.use("/api/vendor-ledger", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, vendorLedgerRouter);
 app.use("/api/purchase-orders", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, purchaseOrdersRouter);
-app.use("/api/xreports", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, xReportRouter);
+app.use("/api/xreports", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, signalSalesOnSuccess, xReportRouter);
 app.use("/api/balance-sheet", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, dailyBalanceSheetRouter);
 app.use("/api/attendance", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, attendanceRouter);
 app.use("/api/inventory/kitchen", authenticate, assertTenantScope, assertSubscriptionActive, withTenantContext, kitchenInventoryRouter);
@@ -845,6 +847,10 @@ io.on("connection", (socket) => {
       socket.emit("auth:error", { message: "Access denied to this restaurant room" });
       return;
     }
+
+    // Owners/admins/managers also join their organization's room, so an
+    // "All outlets" dashboard hears "sales:updated" from every outlet.
+    await joinOrgRoomIfAllowed(socket, decoded, room);
 
     // Prevent duplicate room membership on reconnect
     if (socket.rooms.has(room)) {
