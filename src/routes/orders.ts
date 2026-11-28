@@ -79,6 +79,7 @@ import prisma from "../lib/prisma";
 import { resolveItemPrice } from "../lib/priceResolver";
 
 import { cacheMiddleware, invalidateCache, cacheClear, getRedisClient } from "../lib/cache";
+import { signalSalesOnSuccess } from "../lib/salesSignal";
 
 import { resolveTenantContext, isBarOutlet, isVenueOutlet, type TenantContext } from "../lib/tenantContext";
 
@@ -1878,7 +1879,7 @@ router.post("/:id/request-billing", invalidateCache(["tables:*", "sections:list:
 
 
 
-router.patch("/:id/settle", requireRole("OWNER", "ADMIN", "CASHIER", "MANAGER"), invalidateCache(["tables:*", "sections:list:*", "transactions:*", "analytics:*", "reports:*", "stats:today:*", "venue:sections:*"]), async (req, res) => {
+router.patch("/:id/settle", requireRole("OWNER", "ADMIN", "CASHIER", "MANAGER"), invalidateCache(["tables:*", "sections:list:*", "transactions:*", "analytics:*", "reports:*", "stats:today:*", "venue:sections:*"]), signalSalesOnSuccess, async (req, res) => {
 
   try {
 

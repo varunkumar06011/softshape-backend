@@ -111,6 +111,37 @@ async function getCacheVersion(prefix: string, organizationId?: string): Promise
   }
 }
 
+// Clears name a family — cacheClear("reports:*") bumps "reports:", clearCache("menu:")
+// bumps "menu:" — while each cached route has its own full prefix ("reports:daily-sales").
+// So a cached route reads every family it belongs to ("reports:", "reports:daily-sales:",
+// "reports:daily-sales"), for its organization and globally: any of those clears reaches it.
+// (Reading only the route's own prefix meant no clear ever matched, so after a payment
+// the reports kept serving pre-payment numbers until their TTL ran out.)
+const familiesCache = new Map<string, string[]>();
+function prefixFamilies(prefix: string): string[] {
+  let families = familiesCache.get(prefix);
+  if (!families) {
+    const parts = prefix.split(":").filter(Boolean);
+    const set = new Set<string>([prefix]);
+    for (let i = 1; i <= parts.length; i++) set.add(parts.slice(0, i).join(":") + ":");
+    families = [...set];
+    familiesCache.set(prefix, families);
+  }
+  return families;
+}
+
+async function getFamilyVersion(prefix: string, organizationId?: string): Promise<string> {
+  const reads: Promise<number>[] = [];
+  for (const family of prefixFamilies(prefix)) {
+    reads.push(getCacheVersion(family, organizationId));
+    if (organizationId) reads.push(getCacheVersion(family));
+  }
+  return (await Promise.all(reads)).join(".");
+}
+
+/** For tests: the version string a cached route with this prefix would use right now. */
+export const _familyVersion = getFamilyVersion;
+
 // Increments the version counter for a prefix, making all old cache keys unreachable.
 // Old keys naturally expire via TTL — no SCAN or bucket deletion needed.
 // When organizationId is provided, the version counter is scoped to that organization
@@ -198,7 +229,7 @@ export function cacheMiddleware(prefix: string, ttlMs: number) {
     const user = (req as any).user;
     const tenantId = (user?.activeRestaurantId ?? user?.restaurantId) || "public";
     const organizationId = user?.organizationId;
-    const version = await getCacheVersion(prefix, organizationId);
+    const version = await getFamilyVersion(prefix, organizationId);
     const key = prefix + ":" + version + ":" + (organizationId ?? "global") + ":" + tenantId + ":" + generateCacheKey(req);
     const cached = await cacheGet<{ body: unknown; status: number }>(key);
 

@@ -21,6 +21,7 @@ import { getGstBreakdownWithRate, getEffectiveGstRate } from "../utils/gst";
 import { createAuditLog } from "../lib/auditLog";
 
 import { cacheClear, getRedisClient } from "../lib/cache";
+import { notifySalesChanged } from "../lib/salesSignal";
 
 import { acquireLock, releaseLock } from "../lib/redisLock";
 
@@ -5333,6 +5334,8 @@ export async function settleOrderService(input: SettleOrderInput): Promise<Settl
     cacheClear('stats:today:*');
 
   }
+
+  notifySalesChanged(restaurantId); // admin screens refresh now (lib/salesSignal.ts)
 
 
 

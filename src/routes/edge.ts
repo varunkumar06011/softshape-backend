@@ -29,6 +29,7 @@ import { emitConfigChange } from "../lib/edgeEmit";
 import { getNextTxnNumber } from "../lib/transactionHelpers";
 import { normalizeSettlementAllocations } from "../services/paymentSummaryService";
 import { resolveTenantContext } from "../lib/tenantContext";
+import { notifySalesChanged } from "../lib/salesSignal";
 import { getGstBreakdownWithRate, getEffectiveGstRate } from "../utils/gst";
 
 const router = Router();
@@ -58,6 +59,14 @@ async function invalidateEdgeSyncCaches(restaurantId: string): Promise<void> {
   } catch (err: any) {
     logger.warn(`[EdgeSync] Cache invalidation failed for restaurant ${restaurantId}: ${err.message}`);
   }
+}
+
+// Runs slow post-commit work without holding up the reply to the edge.
+// Errors are logged, never thrown.
+function runInBackground(label: string, work: () => Promise<void>): void {
+  void work().catch((err: any) => {
+    logger.error(`[EdgeSync] ${label}: background work failed: ${err?.message || err}`);
+  });
 }
 
 // ─── POST /api/edge/sync — Receive batch of records from edge server ─────────
@@ -427,6 +436,19 @@ async function processSyncOrderPayload(
     };
     if (createdAt) orderWriteData.createdAt = createdAt;
 
+    // Settle time, saved in this same commit. The stock deduction runs after
+    // the reply to the edge (see below); if a restart interrupts it,
+    // retryFailedDeductions() (which needs settledAt) finishes it. Same value
+    // processTransactionSideEffects() sets when it is missing: the first
+    // bill's settle time.
+    const firstSettle = transactions.length > 0
+      ? (transactions[0].settledAt ? new Date(Number(transactions[0].settledAt)) : (edgeUpdatedAt || new Date()))
+      : null;
+    // A malformed time is skipped (left to the later step, as before) so this
+    // addition can never be the reason a bill fails to save.
+    const settleTime = firstSettle && !Number.isNaN(firstSettle.getTime()) ? firstSettle : null;
+    if (cloudStatus === "PAID" && settleTime) orderWriteData.settledAt = settleTime;
+
     if (existing) {
       // Update existing order (last-write-wins with settlement-rollback guard)
       const updateData: any = {
@@ -444,6 +466,7 @@ async function processSyncOrderPayload(
         updateData.paidAt = edgeUpdatedAt || new Date();
         updateData.billingRequested = false;
       }
+      if (cloudStatus === "PAID" && settleTime && !existing.settledAt) updateData.settledAt = settleTime;
       if (edgeUpdatedAt) updateData.updatedAt = edgeUpdatedAt;
       await tx.order.update({ where: { id: orderId }, data: updateData });
     } else {
@@ -637,24 +660,37 @@ async function processSyncOrderPayload(
 
   // ── Post-commit side effects: inventory deduction + socket events ──────────
   if (txResult.outcome === "applied") {
-    // Process transactions for inventory deduction (outside the data transaction)
-    for (const txn of transactions) {
-      try {
-        await processTransactionSideEffects(restaurantId, orderId, txn, deviceId, edgeUpdatedAt);
-      } catch (err: any) {
-        logger.error(`[EdgeSync] sync-order: post-commit side effects failed for order ${orderId}: ${err.message}`);
-      }
-    }
-
-    // Emit socket event for dashboard update
-    try {
-      const io = getIo();
-      io.to(restaurantId).emit("order:updated", { orderId, restaurantId, status: cloudStatus });
-    } catch {
-      // Socket not initialized — skip
-    }
-
+    // The data is committed: refresh cached reports and, when a bill came in,
+    // tell admin screens now — before the slower stock deduction.
     await invalidateEdgeSyncCaches(restaurantId);
+    if (transactions.length > 0) notifySalesChanged(restaurantId);
+
+    // Stock deduction (many queries, several seconds), KOT cleanup and their
+    // socket events run after the reply. The edge waits for this reply (30 s
+    // budget) before its next push, so replying at commit gets bills to the
+    // cloud sooner and stops busy pushes from timing out and backing off.
+    // deductInventoryForOrder() is idempotent, and retryFailedDeductions()
+    // finishes a deduction that a restart interrupts (settledAt is committed).
+    runInBackground(`sync-order ${orderId}`, async () => {
+      // Process transactions for inventory deduction (outside the data transaction)
+      for (const txn of transactions) {
+        try {
+          await processTransactionSideEffects(restaurantId, orderId, txn, deviceId, edgeUpdatedAt);
+        } catch (err: any) {
+          logger.error(`[EdgeSync] sync-order: post-commit side effects failed for order ${orderId}: ${err.message}`);
+        }
+      }
+
+      // Emit socket event for dashboard update
+      try {
+        const io = getIo();
+        io.to(restaurantId).emit("order:updated", { orderId, restaurantId, status: cloudStatus });
+      } catch {
+        // Socket not initialized — skip
+      }
+
+      await invalidateEdgeSyncCaches(restaurantId);
+    });
   }
 
   return {
@@ -2531,6 +2567,13 @@ async function upsertTransaction(restaurantId: string, txnId: string, data: any)
     }
   }
 
+  // The bill row is saved: refresh cached reports and tell admin screens now
+  // (the stock deduction below can take several seconds).
+  if (settledTxn) {
+    await invalidateEdgeSyncCaches(restaurantId);
+    notifySalesChanged(restaurantId);
+  }
+
   // ── Trigger inventory deduction ──────────────────────────────────────────────
   // Skip when order is missing — no order to deduct from or mark PAID.
   // Inventory deduction will run when the order eventually syncs and a
@@ -2830,6 +2873,7 @@ async function upsertWalkinTransaction(restaurantId: string, txnId: string, data
   });
 
   await invalidateEdgeSyncCaches(restaurantId);
+  notifySalesChanged(restaurantId);
   logger.info(`[EdgeSync] Walk-in transaction ${txnId} created for restaurant ${restaurantId}`);
   return { outcome: "applied" };
 }
@@ -3004,6 +3048,7 @@ async function upsertExpenditure(restaurantId: string, expenditureId: string, da
   });
 
   logger.info(`[EdgeSync] Expenditure ${expenditureId} created for restaurant ${restaurantId} (employeeId=${resolvedEmployeeId || "none"}, ledgerCategoryId=${resolvedLedgerCategoryId || "none"}, entryType=${validEntryType})`);
+  notifySalesChanged(restaurantId);
   return { outcome: "applied" };
 }
 
