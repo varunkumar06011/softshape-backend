@@ -11,7 +11,7 @@ import {
   PLACEHOLDER_CATEGORY_PREFIX,
 } from "./edgeMenuPlaceholders";
 
-function fakeTx(existingIds: string[]) {
+function fakeTx(existingIds: string[], insertedElsewhere: string[] = []) {
   const calls: Array<{ model: string; op: string; args: any }> = [];
   const tx: any = {
     $queryRaw: async (q: any) => {
@@ -22,6 +22,11 @@ function fakeTx(existingIds: string[]) {
   for (const model of ["category", "menuItem", "auditLog"]) {
     tx[model] = { createMany: async (args: any) => { calls.push({ model, op: "createMany", args }); return { count: args.data.length }; } };
   }
+  // RETURNING: rows another sync inserted first are skipped (ON CONFLICT DO NOTHING)
+  tx.menuItem.createManyAndReturn = async (args: any) => {
+    calls.push({ model: "menuItem", op: "createManyAndReturn", args });
+    return args.data.filter((d: any) => !insertedElsewhere.includes(d.id)).map((d: any) => ({ id: d.id }));
+  };
   return { tx, calls };
 }
 
@@ -75,11 +80,14 @@ describe("ensureBillMenuItemsExist", () => {
     const items = calls.find((c) => c.model === "menuItem")!;
     expect(items.args.skipDuplicates).toBe(true);
     expect(items.args.data).toHaveLength(2);
+    expect(items.op).toBe("createManyAndReturn");
     expect(items.args.data[0]).toMatchObject({
       id: "x", name: "Mutton Mandi", basePrice: 450.5, menuType: "FOOD", gstEnabled: true,
       categoryId: placeholderCategoryId("r1"), restaurantId: "r1",
-      isAvailable: false, showInMenu: false, isDeleted: true,
+      isAvailable: false, isDeleted: true,
     });
+    // left at its default (true) so the item shows normally once the PC uploads the real one
+    expect(items.args.data[0]).not.toHaveProperty("showInMenu");
     expect(items.args.data[0].updatedAt.getTime()).toBe(0);
     expect(items.args.data[1]).toMatchObject({ id: "y", basePrice: 0, menuType: "LIQUOR", gstEnabled: false });
 
@@ -88,6 +96,19 @@ describe("ensureBillMenuItemsExist", () => {
       ["MENU_ITEM_PLACEHOLDER_CREATED", "x"],
       ["MENU_ITEM_PLACEHOLDER_CREATED", "y"],
     ]);
+  });
+
+  it("logs and returns only what it inserted when another sync got there first", async () => {
+    const { tx, calls } = fakeTx([], ["x"]);
+    const made = await ensureBillMenuItemsExist(tx, "r1", [{ menuItemId: "x", name: "A" }, { menuItemId: "y", name: "B" }]);
+    expect(made).toEqual([{ id: "y", name: "B" }]);
+    expect(calls.find((c) => c.model === "auditLog")!.args.data.map((a: any) => a.entityId)).toEqual(["y"]);
+  });
+
+  it("writes no audit entry when another sync inserted all of them", async () => {
+    const { tx, calls } = fakeTx([], ["x"]);
+    expect(await ensureBillMenuItemsExist(tx, "r1", [{ menuItemId: "x", name: "A" }])).toEqual([]);
+    expect(calls.some((c) => c.model === "auditLog")).toBe(false);
   });
 });
 

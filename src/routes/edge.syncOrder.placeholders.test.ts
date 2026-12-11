@@ -26,6 +26,7 @@ const h = vi.hoisted(() => {
     if (op === "findMany") return [];
     if (op === "updateMany" || op === "deleteMany") return { count: 0 };
     if (op === "createMany") return { count: args?.data?.length ?? 0 };
+    if (op === "createManyAndReturn") return (args?.data ?? []).map((d: any) => ({ id: d.id }));
     return { id: args?.data?.id || "x" };
   };
   const client: any = new Proxy({}, {
@@ -101,7 +102,7 @@ describe("sync-order: items missing from the cloud menu", () => {
     expect(r.status).toBe(200);
     expect(r.body).toEqual({ outcome: "applied", orderId: "o1", appliedRevision: 4 });
 
-    const items = find("menuItem", "createMany");
+    const items = find("menuItem", "createManyAndReturn");
     expect(items).toHaveLength(1);
     expect(items[0].args.data).toHaveLength(1);
     expect(items[0].args.data[0]).toMatchObject({ id: "pc-only-1", name: "Mutton Mandi", basePrice: 450, isDeleted: true, isAvailable: false });
@@ -115,14 +116,14 @@ describe("sync-order: items missing from the cloud menu", () => {
   it("also covers an item that only appears on a KOT", async () => {
     const kots = [{ id: "k1", kot_number: 3, items: [{ id: "ki1", order_item_id: "oi1", menu_item_id: "kot-only", name: "Lime Soda", price: 60 }] }];
     await request(app).post("/api/edge/sync-order").send(bill(Date.now() - 60_000, [knownLine], kots));
-    expect(find("menuItem", "createMany")[0].args.data.map((m: any) => m.id)).toEqual(["kot-only"]);
+    expect(find("menuItem", "createManyAndReturn")[0].args.data.map((m: any) => m.id)).toEqual(["kot-only"]);
     await tick();
   });
 
   it("writes nothing extra when every item is known", async () => {
     await request(app).post("/api/edge/sync-order").send(bill(Date.now() - 60_000, [knownLine]));
     expect(find("$raw", "menuItemExists")).toHaveLength(1);
-    expect(find("menuItem", "createMany")).toHaveLength(0);
+    expect(find("menuItem", "createManyAndReturn")).toHaveLength(0);
     expect(find("category", "createMany")).toHaveLength(0);
     await tick();
   });

@@ -18,6 +18,8 @@
 //     so the PC's real item is never overwritten;
 //   • are replaced by the real item if the PC uploads it later (its updatedAt
 //     is newer than epoch, so the upload's conflict check lets it through).
+//     showInMenu keeps its default (true) so the replaced item shows normally;
+//     isDeleted/isAvailable already hide the placeholder everywhere.
 // Each placeholder is recorded in AuditLog (MENU_ITEM_PLACEHOLDER_CREATED).
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -74,7 +76,8 @@ function cleanPrice(price: unknown): number {
  * placeholders for the ones that don't. Must run inside the sync transaction,
  * before order items / KOT items are written. Uses INSERT … ON CONFLICT DO
  * NOTHING (skipDuplicates), so a concurrent sync creating the same id can't
- * abort the transaction. Returns the placeholders it created.
+ * abort the transaction. Returns (and records in AuditLog) only the
+ * placeholders this call actually inserted.
  */
 export async function ensureBillMenuItemsExist(
   tx: any,
@@ -116,7 +119,6 @@ export async function ensureBillMenuItemsExist(
       menuType: line.menuType === "LIQUOR" ? "LIQUOR" : "FOOD",
       gstEnabled: line.menuType !== "LIQUOR",
       isAvailable: false,
-      showInMenu: false,
       isDeleted: true,
       deletedAt: now,
       createdAt: now,
@@ -125,9 +127,16 @@ export async function ensureBillMenuItemsExist(
       updatedAt: new Date(0),
     };
   });
-  await tx.menuItem.createMany({ data: created, skipDuplicates: true });
+  // RETURNING gives only the rows inserted here: a concurrent sync that
+  // inserted the same id first is skipped, so it is not logged twice.
+  const insertedRows: Array<{ id: string }> = await tx.menuItem.createManyAndReturn({
+    data: created, skipDuplicates: true, select: { id: true },
+  });
+  const insertedIds = new Set(insertedRows.map((r) => r.id));
+  const inserted = created.filter((m) => insertedIds.has(m.id as string));
+  if (inserted.length === 0) return [];
 
-  const audit: Prisma.AuditLogCreateManyInput[] = created.map((m) => ({
+  const audit: Prisma.AuditLogCreateManyInput[] = inserted.map((m) => ({
     restaurantId,
     action: "MENU_ITEM_PLACEHOLDER_CREATED",
     entityType: "MenuItem",
@@ -136,7 +145,7 @@ export async function ensureBillMenuItemsExist(
   }));
   await tx.auditLog.createMany({ data: audit });
 
-  return created.map((m) => ({ id: m.id as string, name: m.name }));
+  return inserted.map((m) => ({ id: m.id as string, name: m.name }));
 }
 
 // ─── Late bills and stock ────────────────────────────────────────────────────
