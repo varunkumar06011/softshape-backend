@@ -30,6 +30,13 @@ import { getNextTxnNumber } from "../lib/transactionHelpers";
 import { normalizeSettlementAllocations } from "../services/paymentSummaryService";
 import { resolveTenantContext } from "../lib/tenantContext";
 import { notifySalesChanged } from "../lib/salesSignal";
+import {
+  billLinesFromPayload,
+  ensureBillMenuItemsExist,
+  isLateBill,
+  NOT_PLACEHOLDER_CATEGORY,
+  NOT_PLACEHOLDER_MENU_ITEM,
+} from "../lib/edgeMenuPlaceholders";
 import { getGstBreakdownWithRate, getEffectiveGstRate } from "../utils/gst";
 
 const router = Router();
@@ -449,6 +456,16 @@ async function processSyncOrderPayload(
     const settleTime = firstSettle && !Number.isNaN(firstSettle.getTime()) ? firstSettle : null;
     if (cloudStatus === "PAID" && settleTime) orderWriteData.settledAt = settleTime;
 
+    // A bill first reaching the cloud more than 48 h after it was settled
+    // (e.g. a backlog stuck on a cashier PC) must not take stock out today.
+    // Both stock flags are set so neither the deduction below nor the retry
+    // job runs for it; recorded in AuditLog. See lib/edgeMenuPlaceholders.ts.
+    const lateFirstSettle = cloudStatus === "PAID" && existing?.status !== "PAID" && isLateBill(settleTime);
+    if (lateFirstSettle) {
+      orderWriteData.inventoryDeducted = true;
+      orderWriteData.barInventoryDeducted = true;
+    }
+
     if (existing) {
       // Update existing order (last-write-wins with settlement-rollback guard)
       const updateData: any = {
@@ -467,6 +484,10 @@ async function processSyncOrderPayload(
         updateData.billingRequested = false;
       }
       if (cloudStatus === "PAID" && settleTime && !existing.settledAt) updateData.settledAt = settleTime;
+      if (lateFirstSettle) {
+        updateData.inventoryDeducted = true;
+        updateData.barInventoryDeducted = true;
+      }
       if (edgeUpdatedAt) updateData.updatedAt = edgeUpdatedAt;
       await tx.order.update({ where: { id: orderId }, data: updateData });
     } else {
@@ -479,6 +500,28 @@ async function processSyncOrderPayload(
         }
         throw err;
       }
+    }
+
+    if (lateFirstSettle) {
+      await tx.auditLog.create({
+        data: {
+          restaurantId,
+          action: "LATE_BILL_STOCK_SKIPPED",
+          entityType: "Order",
+          entityId: orderId,
+          metadata: { settledAt: settleTime!.toISOString(), receivedAt: new Date().toISOString(), billNumber: orderWriteData.billNumber },
+        },
+      });
+    }
+
+    // 2b. Menu items the cloud doesn't have (PC-only items) would fail the
+    // OrderItem/KotItem foreign key and reject the whole bill on every retry.
+    // Save hidden placeholders for them first. See lib/edgeMenuPlaceholders.ts.
+    const placeholders = await ensureBillMenuItemsExist(tx, restaurantId, billLinesFromPayload(items, kots));
+    if (placeholders.length > 0) {
+      logger.warn(
+        `[EdgeSync] sync-order: order ${orderId} has ${placeholders.length} item(s) missing from the cloud menu — saved hidden placeholders: ${placeholders.map((p) => `${p.name} (${p.id})`).join(", ")}`,
+      );
     }
 
     // 3. Upsert order items (authoritative child snapshot)
@@ -3229,8 +3272,10 @@ router.get("/changes", authenticateEdge, async (req: any, res: Response) => {
     }
 
     // ── Categories ──────────────────────────────────────────────────────────
+    // Placeholders for PC-only items are never sent back to PCs (they would
+    // overwrite the PC's real item) — see lib/edgeMenuPlaceholders.ts.
     const categories = await prisma.category.findMany({
-      where: { restaurantId: { in: restaurantIds }, updatedAt: { gte: since } },
+      where: { restaurantId: { in: restaurantIds }, updatedAt: { gte: since }, ...NOT_PLACEHOLDER_CATEGORY },
     });
     for (const c of categories) {
       changes.push({ table: "category", operation: "upsert", row: c });
@@ -3238,7 +3283,7 @@ router.get("/changes", authenticateEdge, async (req: any, res: Response) => {
 
     // ── Menu Items ──────────────────────────────────────────────────────────
     const menuItems = await prisma.menuItem.findMany({
-      where: { restaurantId: { in: restaurantIds }, updatedAt: { gte: since } },
+      where: { restaurantId: { in: restaurantIds }, updatedAt: { gte: since }, ...NOT_PLACEHOLDER_MENU_ITEM },
     });
     for (const m of menuItems) {
       changes.push({ table: "menu_item", operation: "upsert", row: m });
@@ -3438,8 +3483,9 @@ router.get("/config", authenticateEdge, async (req: any, res: Response) => {
       prisma.floor.findMany({ where: { restaurantId: { in: allRestaurantIds } } }),
       prisma.section.findMany({ where: { restaurantId: { in: allRestaurantIds } } }),
       prisma.table.findMany({ where: { restaurantId: { in: allRestaurantIds } } }),
-      prisma.category.findMany({ where: { restaurantId: { in: allRestaurantIds } } }),
-      prisma.menuItem.findMany({ where: { restaurantId: { in: allRestaurantIds } } }),
+      // Placeholders for PC-only items stay in the cloud (lib/edgeMenuPlaceholders.ts)
+      prisma.category.findMany({ where: { restaurantId: { in: allRestaurantIds }, ...NOT_PLACEHOLDER_CATEGORY } }),
+      prisma.menuItem.findMany({ where: { restaurantId: { in: allRestaurantIds }, ...NOT_PLACEHOLDER_MENU_ITEM } }),
       prisma.menuItemVariant.findMany({ where: { restaurantId: { in: allRestaurantIds } } }),
       prisma.menuItemAddon.findMany({ where: { restaurantId: { in: allRestaurantIds } } }),
       prisma.comboComponent.findMany({ where: { restaurantId: { in: allRestaurantIds } } }),
