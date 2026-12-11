@@ -28,6 +28,7 @@ import { hashPassword, comparePassword } from '../lib/auth';
 import { checkVerificationProof } from '../lib/verificationToken';
 import { emitConfigChange } from '../lib/edgeEmit';
 import { getIo } from '../socket';
+import { parseGoogleReviewSetting, type GoogleReviewSetting } from '../lib/googleReview';
 
 const router = Router();
 
@@ -178,7 +179,8 @@ router.patch('/profile', authenticate as any, withTenantContext as any, requireR
       phoneVerificationProof, emailVerificationProof, sessionId,
       sharedKitchenOutletId,
       managerTabs,
-      expenditureApprovers
+      expenditureApprovers,
+      googleReview
     } = req.body;
 
     // ── OTP verification for phone/email changes ──────────────────────────
@@ -287,6 +289,7 @@ router.patch('/profile', authenticate as any, withTenantContext as any, requireR
     //   managerTabs          — manager tab visibility
     //   expenditureApprovers — names offered in the "Approved by" picker on
     //                          expenditure / voucher screens
+    //   googleReview         — { url, enabled } for the customer review QR page
     const hasManagerTabs = managerTabs !== undefined && typeof managerTabs === 'object';
     let cleanApprovers: string[] | undefined;
     if (expenditureApprovers !== undefined) {
@@ -306,7 +309,17 @@ router.patch('/profile', authenticate as any, withTenantContext as any, requireR
         return res.status(400).json({ error: 'At most 20 approvers allowed' });
       }
     }
-    if (hasManagerTabs || cleanApprovers !== undefined) {
+    // googleReview — { url, enabled }: the outlet's Google review link for the
+    // customer review QR page (only https links on Google's own hosts).
+    let cleanGoogleReview: GoogleReviewSetting | undefined;
+    if (googleReview !== undefined) {
+      try {
+        cleanGoogleReview = parseGoogleReviewSetting(googleReview);
+      } catch (e: any) {
+        return res.status(400).json({ error: e.message });
+      }
+    }
+    if (hasManagerTabs || cleanApprovers !== undefined || cleanGoogleReview !== undefined) {
       const currentOutlet = await prisma.outlet.findUnique({
         where: { id: restaurantId },
         select: { enabledModules: true },
@@ -314,6 +327,7 @@ router.patch('/profile', authenticate as any, withTenantContext as any, requireR
       const nextModules: Record<string, any> = { ...((currentOutlet?.enabledModules as Record<string, any>) || {}) };
       if (hasManagerTabs) nextModules.managerTabs = managerTabs;
       if (cleanApprovers !== undefined) nextModules.expenditureApprovers = cleanApprovers;
+      if (cleanGoogleReview !== undefined) nextModules.googleReview = cleanGoogleReview;
       updateData.enabledModules = nextModules;
     }
 

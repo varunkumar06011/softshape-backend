@@ -23,6 +23,7 @@ import { resolvePublicRestaurant } from "../lib/resolvePublicRestaurant";
 import { verifyTableSignature } from "../lib/tableSignature";
 import { optionalAuth, authenticate, type AuthRequest } from "../middleware/auth";
 import { cacheGet, cacheSet, getRedisClient } from "../lib/cache";
+import { readGoogleReviewSetting } from "../lib/googleReview";
 
 const router = Router();
 
@@ -451,6 +452,57 @@ router.get("/feature-flags/:key", optionalAuth, async (req: any, res) => {
   } catch (error) {
     logger.error({ err: error }, "[public/feature-flags]");
     return res.status(500).json({ error: "Failed to fetch feature flag" });
+  }
+});
+
+/**
+ * GET /api/public/review/:slug
+ *
+ * The customer review page (QR on table cards). Returns the outlet name, its
+ * Google review link and up to 6 of its most-ordered dishes (last 30 days,
+ * food only) so the page can suggest a review the customer edits. 404 when
+ * the outlet is inactive or has not turned Google reviews on. Nothing else
+ * from the outlet's settings is exposed.
+ */
+const REVIEW_DISHES_TTL_SECONDS = 60 * 60;
+router.get("/review/:slug", publicMenuLimiter, async (req, res) => {
+  try {
+    const slug = String(req.params.slug || "").trim();
+    if (!slug || slug.length > 120) return res.status(404).json({ error: "Not found" });
+
+    const outlet = await basePrisma.outlet.findUnique({
+      where: { slug },
+      select: { id: true, name: true, isActive: true, enabledModules: true },
+    });
+    const setting = outlet ? readGoogleReviewSetting(outlet.enabledModules) : null;
+    if (!outlet || !outlet.isActive || !setting?.enabled || !setting.url) {
+      return res.status(404).json({ error: "Reviews are not available for this restaurant" });
+    }
+
+    const cacheKey = `public:review-dishes:${outlet.id}`;
+    let dishes = await cacheGet<string[]>(cacheKey);
+    if (!dishes) {
+      const rows = await basePrisma.$queryRaw<Array<{ name: string }>>`
+        SELECT i."name"
+          FROM "OrderItem" i
+          JOIN "Order" o ON o."id" = i."orderId"
+         WHERE o."restaurantId" = ${outlet.id}
+           AND o."status" = 'PAID'
+           AND o."createdAt" > NOW() - INTERVAL '30 days'
+           AND i."removedFromBill" = false
+           AND i."menuType"::text = 'FOOD'
+         GROUP BY i."name"
+         ORDER BY SUM(i."quantity" - i."cancelledQuantity") DESC
+         LIMIT 6`;
+      dishes = rows.map((row) => String(row.name).trim()).filter(Boolean);
+      await cacheSet(cacheKey, dishes, REVIEW_DISHES_TTL_SECONDS);
+    }
+
+    res.set("Cache-Control", "no-store");
+    res.json({ name: outlet.name, reviewUrl: setting.url, dishes });
+  } catch (error) {
+    logger.error({ err: error }, "[public/review]");
+    res.status(500).json({ error: "Failed to load the review page" });
   }
 });
 
