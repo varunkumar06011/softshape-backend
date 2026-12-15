@@ -179,11 +179,12 @@ async function t1Reports(ctx: NsncCtx, a: any) {
       swiggyOrders: sum((d) => d.swiggy.orders), swiggyGross: sum((d) => d.swiggy.gross), swiggyPayout: sum((d) => d.swiggy.payout),
       zomatoOrders: sum((d) => d.zomato.orders), zomatoGross: sum((d) => d.zomato.gross), zomatoPayout: sum((d) => d.zomato.payout),
       collections: sum((d) => d.collections), expenses: sum((d) => d.expenses), businessNet: sum((d) => d.businessNet),
+      grossBusiness: sum((d) => d.grossBusiness), commissionsDiscounts: sum((d) => d.commissionsDiscounts), balance: sum((d) => d.balance),
       shortageOrExcess: sum((d) => d.shortage ?? 0), daysWithShortage: days.filter((d) => (d.shortage ?? 0) < 0).length,
       latestPending: { swiggy: days.length ? days[days.length - 1].swiggy.pending : 0, zomato: days.length ? days[days.length - 1].zomato.pending : 0 },
     },
     days: days.map((d) => (detailed ? { date: d.date, weekday: weekdayOf(d.date), branch: d.branch, ...d.detail } : {
-      date: d.date, branch: d.branch, offlineNet: d.offlineNet, swiggy: d.swiggy, zomato: d.zomato, collections: d.collections, shortage: d.shortage, expenses: d.expenses, businessNet: d.businessNet,
+      date: d.date, branch: d.branch, offlineNet: d.offlineNet, swiggy: d.swiggy, zomato: d.zomato, collections: d.collections, shortage: d.shortage, expenses: d.expenses, businessNet: d.businessNet, balance: d.balance,
     })),
   };
 }

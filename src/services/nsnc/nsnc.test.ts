@@ -106,15 +106,24 @@ describe("NSNC T1 arithmetic", () => {
       offline: { fr_ac: { orders: "10", gross: "10,000", discount: "500" }, parcel: { gross: "2000" } },
       pay: { cash: "5000", card: "4000", upi: "2000", expected: "11500" },
       online: { swiggy: { orders: "20", gross: "8000", commission: "2000", refunds: "100", lwOrders: "16", pending: "300" }, zomato: { gross: "1000", commission: "250" } },
-      fin: { expenses: "1200" },
+      fin: { opening: "2000", expenses: "1200" }, // a hand-typed expenses value from before is ignored
       checks: { pos: true },
     });
     expect(d.offlineNet).toBe(11500);
+    expect(d.detail.offline["Family Restaurant AC"].avgOrderValue).toBe(950); // 9500 net ÷ 10 orders
+    expect(d.detail.offline["Parcel Counter"].avgOrderValue).toBeUndefined(); // no orders → no average
+    expect(d.detail.offlineTotal.avgOrderValue).toBe(1150);                   // 11500 ÷ 10
     expect(d.swiggy.payout).toBe(5900);
     expect(d.zomato.payout).toBe(750);
     expect(d.collections).toBe(11000);
     expect(d.shortage).toBe(-500);
     expect(d.businessNet).toBe(18150);
+    expect(d.grossBusiness).toBe(21000);              // 12000 offline + 8000 Swiggy + 1000 Zomato
+    expect(d.commissionsDiscounts).toBe(2850);        // 500 discount + 2000 + 100 Swiggy + 250 Zomato
+    expect(d.grossBusiness - d.commissionsDiscounts).toBe(d.businessNet);
+    expect(d.balance).toBe(7150);                     // 18150 net − 11000 collections
+    expect(d.detail.totalAmount).toBe(20150);   // 18150 + opening 2000
+    expect(d.expenses).toBe(9150);              // 20150 − collections 11000
     expect(d.detail.swiggy.ordersGrowthPct).toBe(25);
     expect(d.detail.checksNotDone).not.toContain("POS sales verified");
   });

@@ -1,6 +1,13 @@
 // T1 report arithmetic for NSNC — the same rules as the T1 form (Softshapeai
 // src/t1-portal/t1Schema.js): offline net = gross − discount, platform payout =
-// gross − commission − refunds, shortage = actual collections − expected.
+// gross − commission − refunds, average order value = net ÷ orders,
+// shortage = actual collections − expected,
+// total amount = business net sales + opening amount,
+// expenses = total amount − total collections,
+// gross business = offline gross + platform gross,
+// commissions / discounts = offline discounts + platform commission + refunds
+// (so gross business − commissions / discounts = business net sales),
+// balance = business net sales − total collections.
 
 const OFFLINE: [string, string][] = [
   ["fr_ac", "Family Restaurant AC"], ["bar_ac", "Bar AC"], ["parcel", "Parcel Counter"], ["non_ac", "Non-AC Dining"], ["banquets", "Banquets / PDR"],
@@ -42,6 +49,7 @@ export interface T1Day {
   swiggy: { orders: number; gross: number; payout: number; pending: number };
   zomato: { orders: number; gross: number; payout: number; pending: number };
   collections: number; expected: number | null; shortage: number | null; expenses: number; businessNet: number;
+  grossBusiness: number; commissionsDiscounts: number; balance: number;
   detail: any;
 }
 
@@ -53,7 +61,8 @@ export function summarizeT1(date: string, branch: string, raw: unknown): T1Day {
   let oo = 0, og = 0, od = 0;
   for (const [k, label] of OFFLINE) {
     const c = obj(off[k]);
-    const row = { orders: n(c.orders), gross: n(c.gross), discount: n(c.discount), net: r2(n(c.gross) - n(c.discount)) };
+    const net = r2(n(c.gross) - n(c.discount));
+    const row = { orders: n(c.orders), gross: n(c.gross), discount: n(c.discount), net, avgOrderValue: n(c.orders) ? r2(net / n(c.orders)) : null };
     channels[label] = row;
     oo += row.orders; og += row.gross; od += row.discount;
   }
@@ -75,6 +84,12 @@ export function summarizeT1(date: string, branch: string, raw: unknown): T1Day {
   }
   const offlineNet = r2(og - od);
   const businessNet = r2(offlineNet + plat.swiggy.payout + plat.zomato.payout);
+  const opening = n(fin.opening);
+  const totalAmount = r2(businessNet + opening);
+  const expenses = r2(totalAmount - collA);
+  const grossBusiness = r2(og + plat.swiggy.gross + plat.zomato.gross);
+  const commissionsDiscounts = r2(od + (plat.swiggy.gross - plat.swiggy.payout) + (plat.zomato.gross - plat.zomato.payout));
+  const balance = r2(businessNet - collA);
 
   const google: any = {};
   for (const [k, v] of Object.entries(obj(d.google))) google[k] = obj(v);
@@ -83,14 +98,19 @@ export function summarizeT1(date: string, branch: string, raw: unknown): T1Day {
   const detail = prune({
     preparedBy: d.preparedBy,
     offline: channels,
-    offlineTotal: { orders: oo, gross: r2(og), discount: r2(od), net: offlineNet },
+    offlineTotal: { orders: oo, gross: r2(og), discount: r2(od), net: offlineNet, avgOrderValue: oo ? r2(offlineNet / oo) : null },
     payments: { cash: n(pay.cash), card: n(pay.card), upi: n(pay.upi), other: n(pay.other), total: r2(collA), expected, actual: r2(actual), shortageOrExcess: expected == null ? null : r2(actual - expected) },
     swiggy: plat.swiggy,
     zomato: plat.zomato,
     google,
     food: { saleWithCommission: n(food.withCommission), saleAfterCommission: n(food.afterCommission), consumption: n(food.consumption), narration: food.narration },
-    expenses: n(fin.expenses),
+    grossBusiness,
+    commissionsDiscounts,
     businessNet,
+    balance,
+    openingAmount: opening,
+    totalAmount,
+    expenses,
     checksNotDone: notDone.length === CHECKS.length ? ["(no checks ticked)"] : notDone,
     signedBy: sign,
   }) || {};
@@ -100,7 +120,8 @@ export function summarizeT1(date: string, branch: string, raw: unknown): T1Day {
     offlineNet, offlineGross: r2(og), offlineDiscount: r2(od), offlineOrders: oo,
     swiggy: { orders: plat.swiggy.orders, gross: plat.swiggy.gross, payout: plat.swiggy.payout, pending: plat.swiggy.pending },
     zomato: { orders: plat.zomato.orders, gross: plat.zomato.gross, payout: plat.zomato.payout, pending: plat.zomato.pending },
-    collections: r2(collA), expected, shortage: expected == null ? null : r2(actual - expected), expenses: n(fin.expenses), businessNet,
+    collections: r2(collA), expected, shortage: expected == null ? null : r2(actual - expected), expenses, businessNet,
+    grossBusiness, commissionsDiscounts, balance,
     detail,
   };
 }
